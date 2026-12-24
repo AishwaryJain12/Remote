@@ -33,41 +33,75 @@ enum class FanButton(val label: String) {
     REVERSE("Reverse (R)")
 }
 
+enum class NecBitOrder(val label: String) {
+    BYTE_LSB("Byte-LSB"), // Standard NEC wire order: B3 -> B2 -> B1 -> B0, each byte LSB-first
+    FULL_MSB("Full MSB"), // Bits 31 down to 0
+    FULL_LSB("Full LSB")  // Bits 0 up to 31
+}
+
 data class FanProfile(
     val id: String,
     val name: String,
-    val frequency: Int = 38000,
-    val lsbFirst: Boolean = false,
     val codes: Map<FanButton, Long>
 )
 
 object NecIrEncoder {
-    /** Converts a 32-bit NEC hex code into microsecond on/off pulses for ConsumerIrManager. */
-    fun toPulsePattern(code: Long, lsbFirst: Boolean = false): IntArray {
-        val pattern = IntArray(67)
-        pattern[0] = 9000 // Header mark
-        pattern[1] = 4500 // Header space
+    /** Converts a 32-bit NEC hex code into microsecond mark/space pulses for ConsumerIrManager. */
+    fun toPulsePattern(
+        code: Long,
+        bitOrder: NecBitOrder = NecBitOrder.BYTE_LSB,
+        includeRepeat: Boolean = true
+    ): IntArray {
+        val frame = IntArray(67)
+        frame[0] = 9000 // Header mark
+        frame[1] = 4500 // Header space
 
         var idx = 2
-        for (i in 0 until 32) {
-            val bitPos = if (lsbFirst) i else (31 - i)
-            val bit = (code ushr bitPos) and 1L
-            pattern[idx++] = 560
-            pattern[idx++] = if (bit == 1L) 1690 else 560
+        when (bitOrder) {
+            NecBitOrder.BYTE_LSB -> {
+                for (byteIdx in 3 downTo 0) {
+                    val b = (code ushr (byteIdx * 8)) and 0xFFL
+                    for (bitIdx in 0 until 8) {
+                        val bit = (b ushr bitIdx) and 1L
+                        frame[idx++] = 560
+                        frame[idx++] = if (bit == 1L) 1690 else 560
+                    }
+                }
+            }
+            NecBitOrder.FULL_MSB -> {
+                for (i in 0 until 32) {
+                    val bit = (code ushr (31 - i)) and 1L
+                    frame[idx++] = 560
+                    frame[idx++] = if (bit == 1L) 1690 else 560
+                }
+            }
+            NecBitOrder.FULL_LSB -> {
+                for (i in 0 until 32) {
+                    val bit = (code ushr i) and 1L
+                    frame[idx++] = 560
+                    frame[idx++] = if (bit == 1L) 1690 else 560
+                }
+            }
         }
-        pattern[66] = 560 // Trailing mark
-        return pattern
+        frame[66] = 560 // Trailing stop mark
+
+        if (!includeRepeat) return frame
+
+        // Append standard NEC repeat pulse after ~40 ms inter-frame silence
+        val out = IntArray(frame.size + 4)
+        frame.copyInto(out, 0)
+        out[67] = 40000
+        out[68] = 9000
+        out[69] = 2250
+        out[70] = 560
+        return out
     }
 }
 
-/**
- * Starter NEC test profiles for Orient / Indian BLDC fans.
- * Add verified Orient hex codes from CODES.md in selvakk2k/ha-bldc-fan-ir here if needed.
- */
 val candidateProfiles = listOf(
     FanProfile(
         id = "orient_nec_00ff",
-        name = "Orient Candidate 1 (NEC 0x00FF MSB)",
+        name = "Orient Candidate 1 (0x00FF)",
         codes = mapOf(
             FanButton.POWER   to 0x00FF807FL,
             FanButton.FS_UP   to 0x00FF40BFL,
@@ -80,7 +114,7 @@ val candidateProfiles = listOf(
     ),
     FanProfile(
         id = "orient_nec_01fe",
-        name = "Orient Candidate 2 (NEC 0x01FE MSB)",
+        name = "Orient Candidate 2 (0x01FE)",
         codes = mapOf(
             FanButton.POWER   to 0x01FE48B7L,
             FanButton.FS_UP   to 0x01FE58A7L,
@@ -93,7 +127,7 @@ val candidateProfiles = listOf(
     ),
     FanProfile(
         id = "orient_nec_807f",
-        name = "Orient Candidate 3 (NEC 0x807F MSB)",
+        name = "Orient Candidate 3 (0x807F)",
         codes = mapOf(
             FanButton.POWER   to 0x807F807FL,
             FanButton.FS_UP   to 0x807F40BFL,
@@ -102,20 +136,6 @@ val candidateProfiles = listOf(
             FanButton.LIGHT   to 0x807FA05FL,
             FanButton.TIMER   to 0x807F609FL,
             FanButton.REVERSE to 0x807FE01FL
-        )
-    ),
-    FanProfile(
-        id = "orient_nec_00ff_lsb",
-        name = "Orient Candidate 4 (NEC 0x00FF LSB)",
-        lsbFirst = true,
-        codes = mapOf(
-            FanButton.POWER   to 0x00FF807FL,
-            FanButton.FS_UP   to 0x00FF40BFL,
-            FanButton.FS_DOWN to 0x00FFC03FL,
-            FanButton.MODE    to 0x00FF20DFL,
-            FanButton.LIGHT   to 0x00FFA05FL,
-            FanButton.TIMER   to 0x00FF609FL,
-            FanButton.REVERSE to 0x00FFE01FL
         )
     )
 )
@@ -129,37 +149,65 @@ class MainActivity : ComponentActivity() {
         irManager = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
 
         val initialSavedId = prefs.getString("saved_profile_id", null)
+        val initialFreq = prefs.getInt("saved_freq", 38000)
+        val initialOrderName = prefs.getString("saved_bit_order", NecBitOrder.BYTE_LSB.name)
+        val initialOrder = NecBitOrder.entries.find { it.name == initialOrderName } ?: NecBitOrder.BYTE_LSB
+        val initialRepeat = prefs.getBoolean("saved_repeat", true)
 
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    var savedProfileId by remember { mutableStateOf<String?>(initialSavedId) }
-                    val activeProfile = candidateProfiles.find { it.id == savedProfileId }
+                    var savedProfileId by remember { mutableStateOf(initialSavedId) }
+                    var savedFreq by remember { mutableIntStateOf(initialFreq) }
+                    var savedOrder by remember { mutableStateOf(initialOrder) }
+                    var savedRepeat by remember { mutableStateOf(initialRepeat) }
+
                     val hasIr = irManager?.hasIrEmitter() == true
+                    val statusText = remember(hasIr) {
+                        if (!hasIr) {
+                            "IR Blaster Not Found"
+                        } else {
+                            val ranges = try { irManager?.carrierFrequencies } catch (_: Exception) { null }
+                            val text = ranges?.takeIf { it.isNotEmpty() }
+                                ?.joinToString(", ") { "${it.minFrequency / 1000}–${it.maxFrequency / 1000} kHz" }
+                            if (text != null) "IR Blaster Ready ($text)" else "IR Blaster Ready"
+                        }
+                    }
+
+                    val activeProfile = candidateProfiles.find { it.id == savedProfileId }
 
                     if (activeProfile == null) {
                         ProfileTesterScreen(
                             hasIr = hasIr,
+                            statusText = statusText,
                             profiles = candidateProfiles,
-                            onSend = { profile, button ->
-                                val code = profile.codes[button] ?: return@ProfileTesterScreen
-                                sendRawNec(profile.frequency, code, profile.lsbFirst)
+                            onSendNec = { code, freq, order, repeat ->
+                                val pattern = NecIrEncoder.toPulsePattern(code, order, repeat)
+                                sendPattern(freq, pattern)
                             },
-                            onSendCustomHex = { code, lsbFirst ->
-                                sendRawNec(38000, code, lsbFirst)
+                            onSendRaw = { freq, pattern ->
+                                sendPattern(freq, pattern)
                             },
-                            onSave = { profile ->
-                                prefs.edit().putString("saved_profile_id", profile.id).apply()
+                            onSave = { profile, freq, order, repeat ->
+                                prefs.edit()
+                                    .putString("saved_profile_id", profile.id)
+                                    .putInt("saved_freq", freq)
+                                    .putString("saved_bit_order", order.name)
+                                    .putBoolean("saved_repeat", repeat)
+                                    .apply()
                                 savedProfileId = profile.id
+                                savedFreq = freq
+                                savedOrder = order
+                                savedRepeat = repeat
                                 Toast.makeText(this, "Saved: ${profile.name}", Toast.LENGTH_SHORT).show()
                             }
                         )
                     } else {
                         AerosenseRemoteScreen(
-                            profile = activeProfile,
                             onSend = { button ->
                                 val code = activeProfile.codes[button] ?: return@AerosenseRemoteScreen
-                                sendRawNec(activeProfile.frequency, code, activeProfile.lsbFirst)
+                                val pattern = NecIrEncoder.toPulsePattern(code, savedOrder, savedRepeat)
+                                sendPattern(savedFreq, pattern)
                             },
                             onChangeProfile = {
                                 prefs.edit().remove("saved_profile_id").apply()
@@ -172,30 +220,46 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun sendRawNec(frequency: Int, hexCode: Long, lsbFirst: Boolean) {
+    private fun sendPattern(frequency: Int, pattern: IntArray) {
         val manager = irManager
         if (manager == null || !manager.hasIrEmitter()) {
             Toast.makeText(this, "No IR blaster detected", Toast.LENGTH_SHORT).show()
             return
         }
-        val pattern = NecIrEncoder.toPulsePattern(hexCode, lsbFirst)
-        manager.transmit(frequency, pattern)
+        try {
+            manager.transmit(frequency, pattern)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Transmit failed: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 }
 
 @Composable
 fun ProfileTesterScreen(
     hasIr: Boolean,
+    statusText: String,
     profiles: List<FanProfile>,
-    onSend: (FanProfile, FanButton) -> Unit,
-    onSendCustomHex: (Long, Boolean) -> Unit,
-    onSave: (FanProfile) -> Unit
+    onSendNec: (Long, Int, NecBitOrder, Boolean) -> Unit,
+    onSendRaw: (Int, IntArray) -> Unit,
+    onSave: (FanProfile, Int, NecBitOrder, Boolean) -> Unit
 ) {
+    val bitOrders = NecBitOrder.entries
+    val frequencies = listOf(38000, 36000, 40000)
+
     var index by remember { mutableIntStateOf(0) }
+    var orderIdx by remember { mutableIntStateOf(0) }
+    var freqIdx by remember { mutableIntStateOf(0) }
+    var includeRepeat by remember { mutableStateOf(true) }
+
     var customHex by remember { mutableStateOf("") }
-    var customLsb by remember { mutableStateOf(false) }
     var hexError by remember { mutableStateOf<String?>(null) }
+
+    var rawInput by remember { mutableStateOf("") }
+    var rawError by remember { mutableStateOf<String?>(null) }
+
     val current = profiles[index]
+    val selectedOrder = bitOrders[orderIdx]
+    val selectedFreq = frequencies[freqIdx]
 
     Column(
         modifier = Modifier
@@ -203,54 +267,82 @@ fun ProfileTesterScreen(
             .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
             .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = if (hasIr) "IR Blaster Ready" else "IR Blaster Not Found",
+            text = statusText,
             style = MaterialTheme.typography.labelLarge,
             color = if (hasIr) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         Text(
             text = "Option ${index + 1} of ${profiles.size}",
             style = MaterialTheme.typography.headlineSmall
         )
-        Text(
-            text = current.name,
-            style = MaterialTheme.typography.bodyMedium
-        )
+        Text(text = current.name, style = MaterialTheme.typography.bodyMedium)
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(16.dp))
 
-        Button(
-            onClick = { onSend(current, FanButton.POWER) },
-            modifier = Modifier.fillMaxWidth().height(56.dp)
+        // Signal encoding toggles (shared by candidate buttons, custom hex, and save)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Test Power")
+            OutlinedButton(
+                onClick = { orderIdx = (orderIdx + 1) % bitOrders.size },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1.2f)
+            ) { Text(selectedOrder.label, fontSize = 12.sp) }
+
+            OutlinedButton(
+                onClick = { freqIdx = (freqIdx + 1) % frequencies.size },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text("${selectedFreq / 1000} kHz", fontSize = 12.sp) }
+
+            OutlinedButton(
+                onClick = { includeRepeat = !includeRepeat },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text(if (includeRepeat) "Rep: ON" else "Rep: OFF", fontSize = 12.sp) }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(16.dp))
+
+        Button(
+            onClick = {
+                current.codes[FanButton.POWER]?.let { onSendNec(it, selectedFreq, selectedOrder, includeRepeat) }
+            },
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) { Text("Test Power") }
+
+        Spacer(Modifier.height(10.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedButton(
-                onClick = { onSend(current, FanButton.FS_UP) },
+                onClick = {
+                    current.codes[FanButton.FS_UP]?.let { onSendNec(it, selectedFreq, selectedOrder, includeRepeat) }
+                },
                 modifier = Modifier.weight(1f)
             ) { Text("FS+") }
             OutlinedButton(
-                onClick = { onSend(current, FanButton.FS_DOWN) },
+                onClick = {
+                    current.codes[FanButton.FS_DOWN]?.let { onSendNec(it, selectedFreq, selectedOrder, includeRepeat) }
+                },
                 modifier = Modifier.weight(1f)
             ) { Text("FS-") }
             OutlinedButton(
-                onClick = { onSend(current, FanButton.LIGHT) },
+                onClick = {
+                    current.codes[FanButton.LIGHT]?.let { onSendNec(it, selectedFreq, selectedOrder, includeRepeat) }
+                },
                 modifier = Modifier.weight(1f)
             ) { Text("Light") }
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(14.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -259,27 +351,24 @@ fun ProfileTesterScreen(
             OutlinedButton(
                 onClick = { index = (index - 1 + profiles.size) % profiles.size }
             ) { Text("Previous") }
-
             OutlinedButton(
                 onClick = { index = (index + 1) % profiles.size }
             ) { Text("Next Option") }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
 
         FilledTonalButton(
-            onClick = { onSave(current) },
+            onClick = { onSave(current, selectedFreq, selectedOrder, includeRepeat) },
             modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("It Works — Save This Remote")
-        }
+        ) { Text("It Works — Save This Remote") }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
         HorizontalDivider()
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
 
         Text("Test Any 32-bit NEC Hex Code", style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = customHex,
             onValueChange = {
@@ -291,45 +380,66 @@ fun ProfileTesterScreen(
             isError = hexError != null,
             modifier = Modifier.fillMaxWidth()
         )
-        if (hexError != null) {
-            Text(
-                text = hexError!!,
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall
-            )
+        val hexErr = hexError
+        if (hexErr != null) {
+            Text(hexErr, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
         Spacer(Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = { customLsb = !customLsb },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(if (customLsb) "Order: LSB" else "Order: MSB")
-            }
-            Button(
-                onClick = {
-                    val cleaned = customHex.trim().removePrefix("0x").removePrefix("0X")
-                    val parsed = cleaned.toLongOrNull(16)
-                    if (parsed != null && parsed in 0L..0xFFFFFFFFL && cleaned.isNotEmpty()) {
-                        onSendCustomHex(parsed, customLsb)
-                    } else {
-                        hexError = "Enter a valid 32-bit hex value"
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Send Hex")
-            }
+        Button(
+            onClick = {
+                val cleaned = customHex.trim().removePrefix("0x").removePrefix("0X")
+                val parsed = cleaned.toLongOrNull(16)
+                if (parsed != null && parsed in 0L..0xFFFFFFFFL && cleaned.isNotEmpty()) {
+                    onSendNec(parsed, selectedFreq, selectedOrder, includeRepeat)
+                } else {
+                    hexError = "Enter a valid 32-bit hex value"
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Send Hex (${selectedOrder.label}, ${selectedFreq / 1000} kHz)") }
+
+        Spacer(Modifier.height(20.dp))
+        HorizontalDivider()
+        Spacer(Modifier.height(14.dp))
+
+        Text("Test Raw Microsecond Timings", style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = rawInput,
+            onValueChange = {
+                rawInput = it
+                rawError = null
+            },
+            label = { Text("e.g. 9000, 4500, 560, 560, ...") },
+            maxLines = 3,
+            isError = rawError != null,
+            modifier = Modifier.fillMaxWidth()
+        )
+        val rawErr = rawError
+        if (rawErr != null) {
+            Text(rawErr, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                val tokens = rawInput.trim().split(Regex("[,\\s]+")).filter { it.isNotEmpty() }
+                val values = tokens.mapNotNull { it.toIntOrNull() }
+                val totalUs = values.sumOf { it.toLong() }
+                if (tokens.isEmpty() || values.size != tokens.size || values.any { it <= 0 }) {
+                    rawError = "Enter positive integers separated by commas or spaces"
+                } else if (totalUs >= 2_000_000L) {
+                    rawError = "Total duration must be under 2 seconds"
+                } else {
+                    onSendRaw(selectedFreq, values.toIntArray())
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Send Raw (${selectedFreq / 1000} kHz)") }
     }
 }
 
 @Composable
 fun AerosenseRemoteScreen(
-    profile: FanProfile,
     onSend: (FanButton) -> Unit,
     onChangeProfile: () -> Unit
 ) {
